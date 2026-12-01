@@ -106,6 +106,75 @@ def effective_min_similarity(sims, min_similarity: float = None):
     return min(base, max(floor, max_sim - margin))
 
 
+_BM25_STOP = frozenset({
+    "the", "a", "an", "is", "are", "was", "were", "did", "do", "does", "have", "has", "had",
+    "i", "my", "me", "you", "your", "to", "of", "in", "on", "at", "for", "with", "from",
+    "and", "or", "what", "where", "when", "which", "who", "how", "many", "much", "that",
+    "this", "it", "be", "by", "about", "can", "could", "would", "will", "some", "any",
+    "我", "你", "他", "她", "的", "了", "是", "在", "有", "吗", "呢", "啊", "什么", "怎么", "哪里", "多少",
+})
+_BM25_EN_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{1,}")
+_BM25_CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+_BROAD_QUERY_RE = re.compile(
+    r"(?:哪些|多少|几次|几家|几个|一共|总共|合计|汇总|总结|盘点|回顾|分别|先后|最早|最晚|"
+    r"之前还是之后|先.{1,10}还是先|都干了|都做了|都买过|都去过|清单|列表|"
+    r"\b(?:how many|how much|total|in total|all the|which .{1,35} first|"
+    r"before .{1,35} or|between .{1,35} and|compare|list of|every time|most in|since the start)\b)",
+    re.I,
+)
+
+
+def is_broad_recall_query(query: str) -> bool:
+    """Detect multi-item / aggregation / chronological comparison queries that benefit from wider Top-K."""
+    q = str(query or "").strip()
+    return bool(q and _BROAD_QUERY_RE.search(q))
+
+
+def _bm25_terms(text: str) -> list:
+    low = str(text or "").casefold()
+    out = [w for w in _BM25_EN_RE.findall(low) if w not in _BM25_STOP]
+    for span in _BM25_CJK_RE.findall(low):
+        if len(span) == 1:
+            if span not in _BM25_STOP:
+                out.append(span)
+        else:
+            for i in range(len(span) - 1):
+                bg = span[i:i + 2]
+                if bg not in _BM25_STOP:
+                    out.append(bg)
+    return out
+
+
+def _bm25_scores(query_text: str, candidates: List[MemoryItem]) -> List[float]:
+    """Lightweight IDF-weighted BM25 lexical signal in [0, 1), O(|Q| * N)."""
+    n = len(candidates)
+    if not query_text or n == 0:
+        return [0.0] * n
+    q_terms = list(dict.fromkeys(_bm25_terms(query_text)))
+    if not q_terms:
+        return [0.0] * n
+    docs = [str(getattr(m, "content", "") or "").casefold() for m in candidates]
+    lengths = [max(1, len(d)) for d in docs]
+    avg_len = sum(lengths) / n
+    df = {}
+    for term in q_terms:
+        df[term] = sum(1 for d in docs if term in d)
+    idf = {t: math.log((n - c + 0.5) / (c + 0.5) + 1.0) for t, c in df.items() if c > 0}
+    if not idf:
+        return [0.0] * n
+    k1, b = 1.2, 0.75
+    scores = []
+    for d, dl in zip(docs, lengths):
+        norm = 1.0 - b + b * (dl / avg_len)
+        raw = 0.0
+        for term, w in idf.items():
+            tf = d.count(term)
+            if tf:
+                raw += w * (tf * (k1 + 1.0)) / (tf + k1 * norm)
+        scores.append(raw / (raw + 2.5) if raw > 0.0 else 0.0)
+    return scores
+
+
 def _credibility_of(mem: MemoryItem) -> float:
     """取可信度 0~1（2026-11-08 T06）。
 
@@ -261,10 +330,16 @@ def hybrid_rerank(
         note_silent_error('is_recallable', _e)
         _is_recallable = None
     from config import ACTIVE_WINDOW_BONUS, ACTIVE_WINDOW_MIN_SIM
+    try:
+        from config import (BM25_BONUS_MAX as _BM25_MAX,
+                            SUPERSEDED_HINT_DISCOUNT as _SUP_DISC)
+    except Exception:
+        _BM25_MAX, _SUP_DISC = 0.0, 1.0
 
     sims = _batch_cosine_similarities(query_embedding, candidates)
     eff_min_sim = effective_min_similarity(sims, min_similarity)
-    for mem, sim in zip(candidates, sims):
+    bm25_list = _bm25_scores(query_text, candidates) if (_BM25_MAX and query_text) else None
+    for idx_c, (mem, sim) in enumerate(zip(candidates, sims)):
         # on_demand 的记忆不进普通候选池。只在排序里乘小系数不够 ——
         # 语义足够像时仍可能挤进 Top-K，等于没沉睡。
         if mode == "active" and getattr(mem, "recall_mode", "active") == "on_demand":
@@ -332,10 +407,15 @@ def hybrid_rerank(
                 _entity_hits.add(_e)
         hit_count = len(_entity_hits)
         bonus = min(hit_count * ENTITY_BONUS, ENTITY_BONUS_MAX)
+        if bm25_list is not None:
+            bonus += _BM25_MAX * bm25_list[idx_c]
         final_score = base_score + bonus
         # 2026-11-06 知识降权：外头学来的打 0.55 折，不挤掉经历过的
         if mem.source in KNOWLEDGE_SOURCES:
             final_score *= KNOWLEDGE_DISCOUNT
+        # 存在较新冲突更新时对旧记录温和降权（保留历史，不删除，但让新事实优先排前）
+        if getattr(mem, "superseded_hint_by", None) and _SUP_DISC < 1.0:
+            final_score *= _SUP_DISC
         # 闲置天数只管生命周期（冷存归档），默认不削减相关性排名；显式开启时才生效。
         if LAYER_DECAY_IN_RANKING:
             final_score *= _layer_weight(mem)

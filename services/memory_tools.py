@@ -49,6 +49,28 @@ def add_active(manager, content, session_id, options, operation_id=None, fingerp
         vec_ready = valid_vector(item.embedding)
         item.strength = max(item.strength, 70.0)
         item.consolidation_level = 3
+        if vec_ready and data.get("memories"):
+            from daily_consolidation import is_factual_divergence
+            from recall_engine import cosine_similarity
+            from config import DEDUPLICATION_SIM_THRESHOLD
+            new_priv = bool(getattr(item, "is_private", False))
+            for old_row in data["memories"]:
+                if not isinstance(old_row, dict) or old_row.get("corrected_by") or old_row.get("status") == "superseded":
+                    continue
+                if old_row.get("mem_type") in ("episode", "superseded", "unavailable", "lesson", "reflection"):
+                    continue
+                if bool(old_row.get("is_private", False)) != new_priv:
+                    continue
+                old_sid = str(old_row.get("session_id") or "")
+                if (str(session_id or "").startswith("group:") or old_sid.startswith("group:")) and old_sid != str(session_id or ""):
+                    continue
+                old_emb = old_row.get("embedding")
+                if valid_vector(old_emb, len(item.embedding)):
+                    if cosine_similarity(item.embedding, old_emb) >= DEDUPLICATION_SIM_THRESHOLD and is_factual_divergence(item.content, old_row.get("content", "")):
+                        old_row["superseded_hint_by"] = item.mem_id
+                        for cached in manager.active_mems:
+                            if cached.mem_id == old_row.get("mem_id"):
+                                cached.superseded_hint_by = item.mem_id
         data.setdefault("memories", []).append(item.to_dict())
         result = {"written": True, "mem_id": item.mem_id, "pool": "active", "vector_ready": vec_ready}
         record(data, operation_id, payload, result)

@@ -20,6 +20,30 @@ That is the whole setup. An empty checkout bootstraps itself on first use.
 
 ## Memory reliability fixes
 
+### v3.3.0 (conflict update hints, exact dates, BM25 tie-break & adaptive broad Top-K)
+
+- **Non-destructive conflict update hints**: when a new fact diverges on numbers,
+  polarity, or explicit update cues from a semantically similar (`cos >= 0.78`)
+  same-scope active record (during `add_active` or `daily_consolidation`), older
+  conflicting records are tagged with `superseded_hint_by` instead of deleted.
+  `hybrid_rerank` applies a gentle `SUPERSEDED_HINT_DISCOUNT = 0.78` so newer
+  facts rank first, and `render_for_prompt` surfaces `【已有较新相关记录】`
+  while preserving full history.
+- **Exact ISO calendar dates in prompts**: `_rel_time()` now always includes
+  `YYYY-MM-DD` alongside relative labels (e.g. `昨天 09:30（2026-11-30）`,
+  `2026-11-01（30 天前）`) so chronological reasoning no longer depends on vague
+  relative offsets.
+- **Bounded BM25 lexical boost & adaptive broad Top-K**: `hybrid_rerank` adds a
+  corpus-IDF BM25 signal (`BM25_BONUS_MAX = 0.08`, pure Python, applied strictly
+  after the semantic threshold `sim >= eff_min_sim`) to break embedding ties on
+  rare names/numbers/terms. `recall_core` expands unspecified default `top_k`
+  from `5` to `RECALL_BROAD_TOP_K = 10` for multi-event / summary / chronological
+  comparison queries (`is_broad_recall_query`) while honoring any explicit `top_k`.
+- **Benchmark impact (LongMemEval-M, 120 stratified questions, 460–490 sessions/q,
+  3000-char default budget)**: delivered `Hit` improved `87.3% → 92.2%`
+  (`94/102`), `All-Evidence` `73.5% → 86.3%` (`88/102`), and `MRR`
+  `0.7235 → 0.7601`, outperforming pure cosine Top-5 (`87.3% / 74.5% / 0.7235`).
+
 ### v3.2.1 (recall packing, update preservation & concurrency)
 
 - **Budget-aware excerpt packing**: `render_for_prompt()` extracts query-relevant

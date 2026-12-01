@@ -1837,6 +1837,7 @@ class MemoryItem:
         self.recall_excluded = False
         self.corrected_by = None
         self.superseded_by = None
+        self.superseded_hint_by = None
         self.corrects = None
         self.corrected_at = None
         self.correction_reason = None

@@ -130,8 +130,14 @@ def recall_core(mgr, query, emotion=None, entities=None, *,
     #   out，而不是把异常抛给 MCP 层变成「工具调用失败」。
     # ═══════════════════════════════════════════════════════════════
     try:
+        eff_top_k = top_k
+        if eff_top_k is None:
+            from recall_engine import is_broad_recall_query
+            if is_broad_recall_query(query):
+                import config as _rcfg
+                eff_top_k = getattr(_rcfg, 'RECALL_BROAD_TOP_K', 10)
         out = _recall_unchecked(copy.copy(view), query, emotion, entities,
-                                embedding_func=embedding_func, top_k=top_k)
+                                embedding_func=embedding_func, top_k=eff_top_k)
     except Exception as exc:
         return {'results':[], 'errors':['主召回崩溃: '+type(exc).__name__+': '+str(exc)[:120]],
                 'degraded':True, 'side_effects':{}, '_context':context}
@@ -647,22 +653,23 @@ def _rel_time(at, now):
     at_day = at_dt.date()
     now_day = now_dt.date()
     days = (now_day - at_day).days
+    ymd = at_dt.strftime("%Y-%m-%d")
     if days <= 0:
-        return "今天 " + at_dt.strftime("%H:%M")
+        return "今天 %s（%s）" % (at_dt.strftime("%H:%M"), ymd)
     if days == 1:
-        return "昨天 " + at_dt.strftime("%H:%M")
+        return "昨天 %s（%s）" % (at_dt.strftime("%H:%M"), ymd)
     if days == 2:
-        return "前天 " + at_dt.strftime("%H:%M")
+        return "前天 %s（%s）" % (at_dt.strftime("%H:%M"), ymd)
     if days <= 14:
-        return "%d 天前（%s）" % (days, at_dt.strftime("%m-%d"))
+        return "%d 天前（%s）" % (days, ymd)
     if days <= 60:
-        return "%s（%d 天前）" % (at_dt.strftime("%m-%d"), days)
+        return "%s（%d 天前）" % (ymd, days)
     if at_dt.year != now_dt.year:
         diff = now_dt.year - at_dt.year
         if diff == 1:
-            return "去年 " + at_dt.strftime("%m-%d")
-        return "%d-%s（%d 年前）" % (at_dt.year, at_dt.strftime("%m-%d"), diff)
-    return "%s（%d 个月前）" % (at_dt.strftime("%m-%d"), round(days / 30))
+            return "%s（去年）" % ymd
+        return "%s（%d 年前）" % (ymd, diff)
+    return "%s（%d 个月前）" % (ymd, round(days / 30))
 
 
 _EXCERPT_STOP = frozenset({
@@ -801,7 +808,9 @@ def render_for_prompt(core_result, *, budget=None, now_ts=None):
             at = row.get('last_active') or row.get('create_time')
             label = ('事件时间 '+str(row['event_time'])) if row.get('event_time') else ('记录于'+_rel_time(at, now_ts))
             suffix = {'shortterm':'（这两天）','permanent':'（你特意让我记着的）','cold':'（归档）'}.get(layer,'')
-            qualification = labels(row)
+            qualification = list(labels(row))
+            if row.get('superseded_hint_by') and not row.get('corrected_by'):
+                qualification.append('已有较新相关记录')
             qual_prefix = ('【'+'；'.join(qualification)+'】' if qualification else '')
             has_later = bool(layer == 'longterm' and row.get('later_thought'))
             if has_later:

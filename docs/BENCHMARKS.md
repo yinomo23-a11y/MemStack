@@ -95,6 +95,27 @@ haystack session instances / 18,939 unique embedded texts) using local Ollama
    advantage appears when its lifecycle management runs over time (Section 1:
    **+43.2pp** current-truth R@1 and **0% vs 30.3%** stale/expired pollution).
 
+### LongMemEval-M stress benchmark (`v3.2.0 → v3.2.1 → v3.3.0`)
+
+Stratified 120-question subset of LongMemEval-M (`102` answerable across all 6
+official categories × 17 + `18` abstention questions; `460–490` sessions per
+question, median `475`, local Ollama `bge-m3` 1024-dim, default `RECALL_MAX_CHARS = 3000`
+end-to-end delivery through `recall_core` + `render_for_prompt`):
+
+| System | Delivered Hit@1 | Delivered Hit | Delivered All-Evidence | MRR | Median Candidates |
+|---|---:|---:|---:|---:|---:|
+| `pure_cosine` Top-5 (uncapped, no budget packing) | 64.7% (66) | 87.3% (89) | 74.5% (76) | 0.7235 | 5.0 |
+| `v3.2.0` (before excerpt packing) | 64.7% (66) | 64.7% (66) | 30.4% (31) | 0.6471 | 1.0 |
+| `v3.2.1` (budget-aware excerpt packing) | 64.7% (66) | 87.3% (89) | 73.5% (75) | 0.7235 | 5.0 |
+| `v3.3.0` (`rerank5` only — BM25 tie-break, fixed Top-5) | **66.7% (68)** | 91.2% (93) | 78.4% (80) | 0.7585 | 5.0 |
+| **`v3.3.0` (default — BM25 + adaptive broad Top-K 5→10)** | **66.7% (68)** | **92.2% (94)** | **86.3% (88)** | **0.7601** | **5.0** |
+
+Per-category delivered `Hit / All` (`n = 17` each) in `v3.3.0` vs `v3.2.1`:
+`knowledge-update` `16/14 → 17/16`, `multi-session` `16/8 → 17/13`,
+`single-session-assistant` `17/17 → 17/17`, `single-session-preference`
+`12/12 → 13/13`, `single-session-user` `14/14 → 16/16`, `temporal-reasoning`
+`14/10 → 14/13`.
+
 ---
 
 ## 3. Offline Ablation on a Real Conversational Store (730 memories)

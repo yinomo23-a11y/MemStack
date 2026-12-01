@@ -306,6 +306,59 @@ def _calc_consolidation_score(mem: MemoryItem) -> float:
     return min(100.0, freq_score + emotion_score + manual_score + auto_base + importance_score)
 
 
+_DIV_NUM_RE = __import__('re').compile(r'\d+(?:\.\d+)?|[零一二两三四五六七八九十百千万]+')
+_DIV_NEG_RE = __import__('re').compile(r'(?:不|没|别|不再|戒了|取消|停了|\bnot\b|\bno longer\b|\bstopped\b|\bnever\b)', __import__('re').I)
+_DIV_UPD_RE = __import__('re').compile(r'(?:改成|改为|换成|换了|换号|搬到|搬去|搬家|离职|跳槽|现在是|最新|不再|\bswitched\b|\bmoved to\b|\bchanged to\b|\bupdated\b)', __import__('re').I)
+
+
+def is_factual_divergence(new_text: str, old_text: str) -> bool:
+    """Return True if two semantically close texts diverge on numbers, polarity, or explicit update cues."""
+    import re as _re
+    n_txt, o_txt = str(new_text or ''), str(old_text or '')
+    if _re.sub(r'[\s\W_]+', '', n_txt) == _re.sub(r'[\s\W_]+', '', o_txt):
+        return False
+    nums_a, nums_b = _DIV_NUM_RE.findall(n_txt), _DIV_NUM_RE.findall(o_txt)
+    if (nums_a or nums_b) and nums_a != nums_b:
+        return True
+    if bool(_DIV_NEG_RE.search(n_txt)) != bool(_DIV_NEG_RE.search(o_txt)):
+        return True
+    return bool(_DIV_UPD_RE.search(n_txt))
+
+
+def mark_superseded_hints(new_mem: MemoryItem, existing_list: List[MemoryItem]) -> int:
+    """Tag older same-scope active records that conflict with a newly added fact (non-destructive)."""
+    vec = getattr(new_mem, 'embedding', None)
+    if not vec or not any(x != 0 for x in vec):
+        return 0
+    marked = 0
+    new_sid = str(getattr(new_mem, 'session_id', '') or '')
+    new_priv = bool(getattr(new_mem, 'is_private', False))
+    new_ct = float(getattr(new_mem, 'create_time', 0) or 0)
+    for old in existing_list:
+        if old.mem_id == new_mem.mem_id:
+            continue
+        if getattr(old, 'corrected_by', None) or getattr(old, 'status', 'active') == 'superseded':
+            continue
+        if getattr(old, 'mem_type', '') in ('episode', 'superseded', 'unavailable', 'lesson', 'reflection'):
+            continue
+        if bool(getattr(old, 'is_private', False)) != new_priv:
+            continue
+        old_sid = str(getattr(old, 'session_id', '') or '')
+        if (new_sid.startswith('group:') or old_sid.startswith('group:')) and new_sid != old_sid:
+            continue
+        if getattr(new_mem, 'subject', None) and getattr(old, 'subject', None) and new_mem.subject != old.subject:
+            continue
+        if float(getattr(old, 'create_time', 0) or 0) > new_ct + 1.0:
+            continue
+        old_vec = getattr(old, 'embedding', None)
+        if not old_vec or not any(x != 0 for x in old_vec):
+            continue
+        if cosine_similarity(vec, old_vec) >= DEDUPLICATION_SIM_THRESHOLD and is_factual_divergence(new_mem.content, old.content):
+            old.superseded_hint_by = new_mem.mem_id
+            marked += 1
+    return marked
+
+
 def _find_duplicate(new_mem: MemoryItem, long_term_list: List[MemoryItem]) -> int:
     """去重：优先向量相似度，向量不可用时退回文本比对，返回索引；无匹配返回 -1
 
@@ -363,21 +416,8 @@ def _find_duplicate(new_mem: MemoryItem, long_term_list: List[MemoryItem]) -> in
         if dates_a and dates_b and dates_a!=dates_b:
             continue
         # Do not collapse distinct facts/updates that diverge on numbers, negation, or explicit update cues.
-        _new_txt = str(new_mem.content or '')
-        _old_txt = str(mem.content or '')
-        _old_norm = _norm(_old_txt)
-        if new_norm != _old_norm:
-            _num_pat = r'\d+(?:\.\d+)?|[零一二两三四五六七八九十百千万]+'
-            _nums_a = _dates.findall(_num_pat, _new_txt)
-            _nums_b = _dates.findall(_num_pat, _old_txt)
-            if (_nums_a or _nums_b) and _nums_a != _nums_b:
-                continue
-            _neg_pat = r'(?:不|没|别|不再|戒了|取消|停了|\bnot\b|\bno longer\b|\bstopped\b|\bnever\b)'
-            if bool(_dates.search(_neg_pat, _new_txt, _dates.I)) != bool(_dates.search(_neg_pat, _old_txt, _dates.I)):
-                continue
-            _upd_pat = r'(?:改成|改为|换成|换了|换号|搬到|搬去|搬家|离职|跳槽|现在是|最新|不再|\bswitched\b|\bmoved to\b|\bchanged to\b|\bupdated\b)'
-            if _dates.search(_upd_pat, _new_txt, _dates.I):
-                continue
+        if is_factual_divergence(new_mem.content, mem.content):
+            continue
         # ① 向量可用时走向量
         if _has_valid_emb(new_mem.embedding) and _has_valid_emb(mem.embedding):
             if cosine_similarity(new_mem.embedding, mem.embedding) >= DEDUPLICATION_SIM_THRESHOLD:
@@ -1572,6 +1612,7 @@ def _consolidate_locked() -> dict:
                     except Exception:
                         # 判不了就留空，不阻断写入
                         pass
+                mark_superseded_hints(new_mem, active_list)
                 active_list.append(new_mem)
                 _working_receipts[_wkey] = {
                     "state": "committed", "mem_ids": [new_mem.mem_id],
@@ -1692,6 +1733,7 @@ def _consolidate_locked() -> dict:
                     #   （不是的已经在上面 continue 丢掉了）。
                     if _recat and not (getattr(_pm, "category", "") or "").strip():
                         _pm.category = _recat
+                    mark_superseded_hints(_pm, active_list)
                     active_list.append(_pm)
                     _pending_receipts[_receipt_key].update(state='committed', mem_ids=[_pm.mem_id])
                     stats["consolidated"] += 1

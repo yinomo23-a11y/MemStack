@@ -1,4 +1,4 @@
-"""Offline regression tests for v3.2.1 recall packing, update preservation, and concurrency fixes."""
+"""Offline regression tests for v3.2.1/v3.3.0 recall packing, update hints, BM25, and concurrency."""
 
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -215,6 +215,99 @@ class AuditRepairs5Test(unittest.TestCase):
         mgr = MemoryManager(embedding_func=count_embed)
         recall_core(mgr, "park walk", embedding_func=count_embed, session_id="s1")
         self.assertEqual(sum(1 for t in calls if t == "park walk"), 1)
+
+    def test_conflict_update_tags_older_record_and_ranks_newer_first(self):
+        from memory_manager import MemoryManager
+        from services.memory_tools import mcp_add
+        from services.recall_service import recall_core, render_for_prompt
+
+        old_vec = [1.0, 0.0, 0.0, 0.0]
+        new_vec = [0.856, 0.517, 0.0, 0.0]
+
+        def embed(text):
+            return new_vec if "45" in text else old_vec
+
+        mgr = MemoryManager(embedding_func=embed)
+        r_old = mcp_add(mgr, {"session_id": "s1", "content": "My commute takes 25 minutes by bus.", "is_manual": True})
+        r_new = mcp_add(mgr, {"session_id": "s1", "content": "My commute now takes 45 minutes by train.", "is_manual": True})
+
+        old_mem = next(m for m in mgr.active_mems if m.mem_id == r_old["mem_id"])
+        self.assertEqual(old_mem.superseded_hint_by, r_new["mem_id"])
+
+        core = recall_core(mgr, "How long is my commute?", embedding_func=lambda _: old_vec, session_id="s1")
+        ids = [m.mem_id for m, _ in core["results"]]
+        self.assertEqual(ids[0], r_new["mem_id"])
+        self.assertIn(r_old["mem_id"], ids)
+        rendered = render_for_prompt(core)
+        self.assertIn("已有较新相关记录", rendered["text"])
+        self.assertRegex(rendered["text"], r"\d{4}-\d{2}-\d{2}")
+
+    def test_rel_time_always_includes_exact_iso_date(self):
+        import datetime
+        from services.recall_service import _rel_time
+
+        now_dt = datetime.datetime(2026, 12, 1, 15, 30)
+        now_ts = now_dt.timestamp()
+        for delta_days in (0, 1, 2, 5, 30, 120, 400):
+            target_dt = now_dt - datetime.timedelta(days=delta_days)
+            out = _rel_time(target_dt.timestamp(), now_ts)
+            self.assertIn(target_dt.strftime("%Y-%m-%d"), out)
+
+    def test_bm25_lexical_bonus_breaks_ties_and_respects_semantic_gate(self):
+        from recall_engine import hybrid_rerank
+        from schema import MemoryItem
+
+        q_vec = [1.0, 0.0, 0.0, 0.0]
+        mems = []
+        for i in range(19):
+            m = MemoryItem(f"Routine grocery shopping note number {i}.", mem_type="long_term", session_id="s1")
+            m.mem_id = f"fill-{i}"
+            m.embedding = list(q_vec)
+            mems.append(m)
+        target = MemoryItem("Bought a fresh CinnamonRoll77 pastry at the bakery.", mem_type="long_term", session_id="s1")
+        target.mem_id = "target-bm25"
+        target.embedding = list(q_vec)
+        mems.append(target)
+
+        low_sim = MemoryItem("Unrelated CinnamonRoll77 low similarity entry.", mem_type="long_term", session_id="s1")
+        low_sim.mem_id = "low-sim"
+        low_sim.embedding = [0.2, 0.9798, 0.0, 0.0]
+        mems.append(low_sim)
+
+        ranked = hybrid_rerank(
+            q_vec, [], {"valence": "neutral", "intensity": 0.0}, mems,
+            top_k=5, update_strength=False,
+            query_text="Where did I buy CinnamonRoll77?", min_similarity=0.45,
+        )
+        self.assertEqual(ranked[0][0].mem_id, "target-bm25")
+        self.assertNotIn("low-sim", [m.mem_id for m, _ in ranked])
+
+    def test_broad_recall_query_expands_default_top_k_only_when_unspecified(self):
+        import config
+        from memory_manager import MemoryManager
+        from recall_engine import is_broad_recall_query
+        from schema import MemoryItem
+        from services.recall_service import recall_core
+
+        self.assertTrue(is_broad_recall_query("How many books did I finish in total?"))
+        self.assertTrue(is_broad_recall_query("汇总一下我做过哪些项目"))
+        self.assertFalse(is_broad_recall_query("What is the office Wi-Fi password?"))
+
+        vec = [1.0, 0.0, 0.0, 0.0]
+        mgr = MemoryManager(embedding_func=lambda _: vec)
+        mgr.active_mems = []
+        for i in range(12):
+            m = MemoryItem(f"Completed project milestone {i}.", mem_type="long_term", session_id="s1")
+            m.mem_id = f"proj-{i}"
+            m.embedding = list(vec)
+            mgr.active_mems.append(m)
+
+        narrow = recall_core(mgr, "project milestone", embedding_func=lambda _: vec, session_id="s1")
+        broad = recall_core(mgr, "How many project milestones in total?", embedding_func=lambda _: vec, session_id="s1")
+        explicit = recall_core(mgr, "How many project milestones in total?", embedding_func=lambda _: vec, top_k=3, session_id="s1")
+        self.assertEqual(len(narrow["results"]), config.RECALL_TOP_K)
+        self.assertEqual(len(broad["results"]), config.RECALL_BROAD_TOP_K)
+        self.assertEqual(len(explicit["results"]), 3)
 
 
 if __name__ == "__main__":

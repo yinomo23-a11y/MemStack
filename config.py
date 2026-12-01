@@ -23,7 +23,7 @@ See ``.env.example`` for every supported variable.
 
 import os
 
-VERSION = "3.2.1"
+VERSION = "3.3.0"
 
 # ── Root and data directory ──────────────────────────────────────────────────
 
@@ -174,6 +174,9 @@ DECAY_RATE_MAP = {3: 2.0, 2: 5.0, 1: 8.0}
 # ── Recall weights ──────────────────────────────────────────────────────────
 
 RECALL_TOP_K = 5
+RECALL_BROAD_TOP_K = 10
+BM25_BONUS_MAX = 0.08
+SUPERSEDED_HINT_DISCOUNT = 0.78
 RECALL_MAX_CHARS = 3000
 ACTIVE_WINDOW_BONUS = 0.08
 ACTIVE_WINDOW_MIN_SIM = 0.58
