@@ -98,7 +98,10 @@ def merge_write_json(path, rows, *, key="mem_id",
     dropped = []
     try:
         if os.path.exists(path):
-            disk = load_json(path, {})
+            with open(path, "r", encoding="utf-8") as _f:
+                disk = json.load(_f)
+            if not isinstance(disk, dict):
+                raise ValueError("invalid JSON root")
             disk_rows = disk.get(top_key, []) or []
             mine = {str(r.get(key) or "") for r in rows}
             disk_ids = {str(dr.get(key) or "") for dr in disk_rows}

@@ -99,6 +99,7 @@ def main(argv):
                          ("memory_tools", "test_memory_tools_integration.py"),
                          ("distillation_regressions", "test_distillation_regressions.py"),
                          ("memory_reliability", "test_audit_repairs_4.py"),
+                         ("recall_and_update_fixes", "test_audit_repairs_5.py"),
                          ("privacy_gate", "tools/privacy_scan.py")):
         total += 1
         ok, out = run(script)

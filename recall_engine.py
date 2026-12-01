@@ -51,7 +51,7 @@ _VEC_MATRIX_CACHE_MAX = 8
 
 
 def _batch_cosine_similarities(query_embedding: List[float], candidates: List[MemoryItem]) -> List[float]:
-    """Batch cosine similarities with optional NumPy acceleration + matrix cache."""
+    """Batch cosine similarities with optional NumPy acceleration (stateless, no id()-keyed cache)."""
     n = len(candidates)
     if not query_embedding or n == 0:
         return [0.0] * n
@@ -63,31 +63,19 @@ def _batch_cosine_similarities(query_embedding: List[float], candidates: List[Me
             if q_norm == 0.0 or not math.isfinite(q_norm):
                 return [0.0] * n
             q_unit = q / q_norm
-            emb_ids = tuple(id(getattr(mem, "embedding", None)) for mem in candidates)
-            cache_key = (dim, emb_ids)
-            cached = _VEC_MATRIX_CACHE.get(cache_key)
-            if cached is None:
-                valid_idx = []
-                valid_vecs = []
-                for idx, mem in enumerate(candidates):
-                    emb = getattr(mem, "embedding", None)
-                    if emb is not None and len(emb) == dim:
-                        valid_idx.append(idx)
-                        valid_vecs.append(emb)
-                if valid_vecs:
-                    mat = _np.asarray(valid_vecs, dtype=_np.float32)
-                    norms = _np.linalg.norm(mat, axis=1, keepdims=True)
-                    safe_norms = _np.where(norms > 0.0, norms, 1.0)
-                    unit_mat = _np.where(norms > 0.0, mat / safe_norms, 0.0)
-                else:
-                    unit_mat = None
-                cached = (valid_idx, unit_mat)
-                if len(_VEC_MATRIX_CACHE) >= _VEC_MATRIX_CACHE_MAX:
-                    _VEC_MATRIX_CACHE.clear()
-                _VEC_MATRIX_CACHE[cache_key] = cached
-            valid_idx, unit_mat = cached
+            valid_idx = []
+            valid_vecs = []
+            for idx, mem in enumerate(candidates):
+                emb = getattr(mem, "embedding", None)
+                if emb is not None and len(emb) == dim:
+                    valid_idx.append(idx)
+                    valid_vecs.append(emb)
             out = [0.0] * n
-            if unit_mat is not None:
+            if valid_vecs:
+                mat = _np.asarray(valid_vecs, dtype=_np.float32)
+                norms = _np.linalg.norm(mat, axis=1, keepdims=True)
+                safe_norms = _np.where(norms > 0.0, norms, 1.0)
+                unit_mat = _np.where(norms > 0.0, mat / safe_norms, 0.0)
                 sims = _np.maximum(0.0, unit_mat @ q_unit)
                 for idx, val in zip(valid_idx, sims.tolist()):
                     out[idx] = float(val) if math.isfinite(val) else 0.0

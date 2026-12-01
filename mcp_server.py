@@ -376,7 +376,7 @@ def handle_request(req: dict):
 
             # 错误也报出来（不静默 —— 这是方案 P1 的核心诉求）。
             trailer = "\n" + json.dumps(_items_meta, ensure_ascii=False) if _items_meta else ""
-            _errs = core.get("errors") or []
+            _errs = list(core.get("errors") or []) + list(core.get("warnings") or [])
             if _errs:
                 report = "\n[召回过程中 %d 个问题: %s]" % (len(_errs), "; ".join(_errs[:3]))
                 _text += limit_text(report, max(1, 4096 - len(_text) - len(trailer)))

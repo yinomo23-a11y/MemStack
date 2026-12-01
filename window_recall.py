@@ -145,10 +145,8 @@ def _save_cache(cache: dict, live_keys: set = None, expected_dim: int = None) ->
                 and valid_vector(v, expected_dim)
             }
         os.makedirs(os.path.dirname(WINDOW_EMBED_CACHE), exist_ok=True)
-        tmp = WINDOW_EMBED_CACHE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(to_save, f, ensure_ascii=False)
-        os.replace(tmp, WINDOW_EMBED_CACHE)
+        from atomic_io import atomic_write_json
+        atomic_write_json(WINDOW_EMBED_CACHE, to_save)
         _CACHE_MEMORY.update(key=None, data={})
     except Exception:
         pass
@@ -217,7 +215,7 @@ def _read_window_turns(session_id=None, days=30):
 def recall_window(query, *, session_id=None, top_k=WINDOW_RECALL_TOP_K,
                   min_sim=WINDOW_RECALL_MIN_SIM,
                   embedding_func=None, days=30,
-                  turns=None, context=None):
+                  turns=None, context=None, query_embedding=None):
     """在 window 里做语义召回。
 
     返回：
@@ -253,14 +251,17 @@ def recall_window(query, *, session_id=None, top_k=WINDOW_RECALL_TOP_K,
 
     out["stats"]["turns"] = len(rows)
 
-    # query 向量
-    try:
-        qv = embedding_func(q)
-    except Exception as e:
-        out["reason"] = "query embedding 失败: %s" % type(e).__name__
-        out["elapsed_ms"] = (time.time() - t0) * 1000
-        return out
+    # query 向量（优先复用上层已算向量，避免重复调用嵌入接口）
     from services.evidence_semantics import valid_vector
+    if query_embedding is not None and valid_vector(query_embedding):
+        qv = query_embedding
+    else:
+        try:
+            qv = embedding_func(q)
+        except Exception as e:
+            out["reason"] = "query embedding 失败: %s" % type(e).__name__
+            out["elapsed_ms"] = (time.time() - t0) * 1000
+            return out
     if not valid_vector(qv):
         out["reason"] = "query 向量为空"
         out["elapsed_ms"] = (time.time() - t0) * 1000

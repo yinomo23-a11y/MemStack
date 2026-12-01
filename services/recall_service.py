@@ -38,6 +38,7 @@ r"""记忆召回服务：把 memory_cli 里 172 行的 recall 分支抽成可复
 import sys
 import os
 import json
+import re
 
 _BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _BASE not in sys.path:
@@ -45,7 +46,7 @@ if _BASE not in sys.path:
 
 
 def recall_core(mgr, query, emotion=None, entities=None, *,
-                embedding_func=None, top_k=10, session_id='', as_of=None, subject='', predicate=''):
+                embedding_func=None, top_k=None, session_id='', as_of=None, subject='', predicate=''):
     """Build a request-local view shared by all recall channels."""
     import copy
     from services.recall_policy import RecallContext, select, eligible
@@ -112,7 +113,8 @@ def recall_core(mgr, query, emotion=None, entities=None, *,
                 pool_lookup[row['mem_id']] = 'active'
         for attr, pool, _ in pools:
             candidates = (m for m in getattr(view, attr, []) or [] if pool_lookup[m.mem_id] == pool)
-            setattr(view, attr, copy.deepcopy(select(candidates, context, pool=pool, sources=sources)))
+            setattr(view, attr, [copy.copy(m) for m in select(candidates, context, pool=pool, sources=sources)])
+        view._already_selected = True
         view.active_mems.extend(
             m for m in view.cold_mems
             if getattr(m, 'content_source', '') == 'explicit_correction')
@@ -128,7 +130,7 @@ def recall_core(mgr, query, emotion=None, entities=None, *,
     #   out，而不是把异常抛给 MCP 层变成「工具调用失败」。
     # ═══════════════════════════════════════════════════════════════
     try:
-        out = _recall_unchecked(view, query, emotion, entities,
+        out = _recall_unchecked(copy.copy(view), query, emotion, entities,
                                 embedding_func=embedding_func, top_k=top_k)
     except Exception as exc:
         return {'results':[], 'errors':['主召回崩溃: '+type(exc).__name__+': '+str(exc)[:120]],
@@ -220,7 +222,7 @@ def recall_core(mgr, query, emotion=None, entities=None, *,
                 sources[anchor.mem_id] = anchor
                 # Explicit current configuration answers this attribute. Keep
                 # old records on disk, but do not inject conflicting historical ages.
-                for key in ('results','_shortterm_results','_cold_results','_permanent_results','_distilled_results'):
+                for key in ('results','_shortterm_results','_cold_results','_permanent_results','_distilled_results','_lexical_results'):
                     out[key] = []
                 out['_window_results'] = None
                 episode_hits = []
@@ -234,7 +236,7 @@ def recall_core(mgr, query, emotion=None, entities=None, *,
             available.extend(hit[0] for hit in out.get('_distilled_results',[]) if supported(hit[0]))
             if out['_identity_results']:
                 available = [hit[0] for hit in out['_identity_results']]
-            for key in ('results','_shortterm_results','_cold_results','_permanent_results','_distilled_results'):
+            for key in ('results','_shortterm_results','_cold_results','_permanent_results','_distilled_results','_lexical_results'):
                 out[key] = [hit for hit in out.get(key, []) if supported(hit[0] if isinstance(hit,(tuple,list)) else hit)]
             if out.get('_window_results'):
                 out['_window_results']['items'] = [r for r in out['_window_results'].get('items',[])
@@ -304,7 +306,7 @@ def recall_core(mgr, query, emotion=None, entities=None, *,
 
 def _recall_unchecked(mgr, query, emotion=None, entities=None, *,
                 embedding_func=None,
-                top_k=10):
+                top_k=None):
     """纯召回 + 加工（8 步里的 1~5 + 7）。
 
     参数：
@@ -390,10 +392,10 @@ def _recall_unchecked(mgr, query, emotion=None, entities=None, *,
         incompatible += len(rows)-len(valid)
         setattr(mgr,attr,valid)
     if incompatible:
-        out['errors'].append('跳过向量未就绪或维度不符的候选: %d' % incompatible)
+        out.setdefault('warnings', []).append('跳过向量未就绪或维度不符的候选: %d' % incompatible)
     # ③ 主召回
     try:
-        results = mgr.recall(qemb, entities, emotion, query_text=query)
+        results = mgr.recall(qemb, entities, emotion, query_text=query, top_k=top_k)
     except Exception as e:
         results = []
         out["errors"].append("主召回失败: %s" % type(e).__name__)
@@ -484,6 +486,7 @@ def _recall_unchecked(mgr, query, emotion=None, entities=None, *,
             session_id=(getattr(mgr, '_request_context', None).session_id or None) if str(getattr(getattr(mgr, '_request_context', None), 'session_id', '')).startswith('group:') else None,
             context=getattr(mgr, '_request_context', None),
             embedding_func=embedding_func,
+            query_embedding=qemb,
         )
         if _wr.get("ok"):
             out["_window_results"] = _wr
@@ -662,8 +665,70 @@ def _rel_time(at, now):
     return "%s（%d 个月前）" % (at_dt.strftime("%m-%d"), round(days / 30))
 
 
+_EXCERPT_STOP = frozenset({
+    'the', 'a', 'an', 'is', 'are', 'was', 'were', 'did', 'do', 'does', 'have', 'has', 'had',
+    'i', 'my', 'me', 'you', 'your', 'to', 'of', 'in', 'on', 'at', 'for', 'with', 'from',
+    'and', 'or', 'what', 'where', 'when', 'which', 'who', 'how', 'many', 'much', 'that',
+    'this', 'it', 'be', 'by', 'about', 'can', 'could', 'would', 'will', 'some', 'any',
+    '我', '你', '他', '她', '的', '了', '是', '在', '有', '吗', '呢', '啊', '什么', '怎么', '哪',
+})
+
+
+def _excerpt_body(body, query, max_chars):
+    """Extract query-relevant segments in original order within max_chars."""
+    if len(body) <= max_chars:
+        return body
+    if max_chars <= 16:
+        return body[:max(0, max_chars - 1)] + ('…' if max_chars > 0 else '')
+    q = str(query or '').casefold()
+    terms = [w for w in re.findall(r'[a-z0-9]{2,}', q) if w not in _EXCERPT_STOP]
+    cjk = ''.join(re.findall(r'[\u4e00-\u9fff]+', q))
+    terms.extend(cjk[i:i + 2] for i in range(max(0, len(cjk) - 1)) if cjk[i:i + 2] not in _EXCERPT_STOP)
+    if not terms and cjk:
+        terms = [ch for ch in cjk if ch not in _EXCERPT_STOP]
+    terms = list(dict.fromkeys(terms))
+
+    raw_segs = [s.strip() for s in body.splitlines() if s.strip()]
+    if len(raw_segs) <= 1:
+        raw_segs = [s.strip() for s in re.split(r'(?<=[。！？!?.;；])\s+', body) if s.strip()]
+    if not raw_segs:
+        return body[:max_chars - 1].rstrip() + '…'
+
+    def score_seg(seg):
+        low = seg.casefold()
+        return sum(1 for t in terms if t in low) if terms else 0
+
+    scored = [(score_seg(seg), idx) for idx, seg in enumerate(raw_segs)]
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    chosen = []
+    used = 0
+    sep = ' ... '
+    for sc, idx in scored:
+        seg = raw_segs[idx]
+        add = len(seg) + (len(sep) if chosen else 0)
+        if chosen and used + add > max_chars - 1:
+            if sc == 0:
+                break
+            continue
+        if not chosen and len(seg) > max_chars - 1:
+            low = seg.casefold()
+            hit = min((pos for t in terms if (pos := low.find(t)) >= 0), default=0)
+            start = max(0, hit - max_chars // 3)
+            window = seg[start:start + max_chars - (2 if start else 1)].strip()
+            return ('…' if start else '') + window + '…'
+        chosen.append(idx)
+        used += add
+        if used >= max_chars - 24:
+            break
+    chosen.sort()
+    out = sep.join(raw_segs[i] for i in chosen)
+    if len(out) > max_chars - 1:
+        out = out[:max_chars - 1].rstrip()
+    return out + '…'
+
+
 def render_for_prompt(core_result, *, budget=None, now_ts=None):
-    """Pack whole rendered records; receipts describe the text actually delivered."""
+    """Pack rendered records within budget; excerpt long plain records instead of dropping top hits."""
     import time
     from services.recall_policy import row_of
     if now_ts is None:
@@ -677,15 +742,27 @@ def render_for_prompt(core_result, *, budget=None, now_ts=None):
     from services.quality_reviews import equivalence_keys
     equivalences=equivalence_keys(list(core_result.get('_source_lookup',{}).values()))
     seen_groups=set()
+    query_text = getattr(core_result.get('_context'), 'query', '') or ''
 
-    def pack(text, metadata):
+    def pack(text, metadata, *, prefix=None, body=None, allow_excerpt=False, max_item_chars=None):
         nonlocal used, skipped
         mid = metadata.get('id') or metadata.get('mem_id')
         if mid and mid in seen:
             return
         group=equivalences.get(str(mid),str(mid)) if mid else None
         if group and group in seen_groups:return
-        cost = len(text) + (1 if lines else 0)
+        nl = 1 if lines else 0
+        rem = budget - used - nl
+        cap = rem if max_item_chars is None else min(rem, max_item_chars)
+        if len(text) > cap:
+            if allow_excerpt and prefix is not None and body is not None and budget >= 200 and cap - len(prefix) >= 80:
+                trimmed = _excerpt_body(body, query_text, cap - len(prefix))
+                text = prefix + trimmed
+                metadata = dict(metadata, truncated=True)
+            else:
+                skipped += 1
+                return
+        cost = len(text) + nl
         if used + cost > budget:
             skipped += 1
             return
@@ -710,10 +787,13 @@ def render_for_prompt(core_result, *, budget=None, now_ts=None):
         except Exception as exc:
             core_result.setdefault('errors', []).append('情景档渲染失败: ' + type(exc).__name__)
 
+    from services.evidence_semantics import labels
     for key, layer in (('_identity_results','identity'), ('results','longterm'), ('_shortterm_results','shortterm'),
                        ('_permanent_results','permanent'), ('_cold_results','cold'),('_distilled_results','distilled'),
                        ('_lexical_results','lexical')):
-        for hit in core_result.get(key) or []:
+        hits = list(core_result.get(key) or [])
+        prepared = []
+        for hit in hits:
             mem = hit[0] if isinstance(hit,(tuple,list)) else hit
             score = hit[1] if isinstance(hit,(tuple,list)) and len(hit)>1 else 0.
             row = row_of(mem)
@@ -721,18 +801,30 @@ def render_for_prompt(core_result, *, budget=None, now_ts=None):
             at = row.get('last_active') or row.get('create_time')
             label = ('事件时间 '+str(row['event_time'])) if row.get('event_time') else ('记录于'+_rel_time(at, now_ts))
             suffix = {'shortterm':'（这两天）','permanent':'（你特意让我记着的）','cold':'（归档）'}.get(layer,'')
-            from services.evidence_semantics import labels
             qualification = labels(row)
-            body = ('【'+'；'.join(qualification)+'】' if qualification else '') + content
-            if layer == 'longterm' and row.get('later_thought'):
+            qual_prefix = ('【'+'；'.join(qualification)+'】' if qualification else '')
+            has_later = bool(layer == 'longterm' and row.get('later_thought'))
+            if has_later:
                 from memory_manager import format_with_later_thought
-                body = ('【'+'；'.join(qualification)+'】' if qualification else '') + format_with_later_thought(mem)
+                body_text = format_with_later_thought(mem)
+            else:
+                body_text = content
             if layer == 'longterm' and row.get('category') == 'stable_profile':
                 label = '长期保留，事件时间未注明' if not row.get('event_time') else label
-            text = '- %s%s：%s' % (label, suffix, body)
+            prefix = '- %s%s：%s' % (label, suffix, qual_prefix)
+            text = prefix + body_text
             mid = str(row.get('mem_id') or '')
-            pack(text, {'content':content,'score':round(float(score or 0),4),
-                        'layer':layer,'id':mid,'mem_id':mid,'confirmable':False})
+            prepared.append((text, prefix, body_text, has_later,
+                             {'content':content,'score':round(float(score or 0),4),
+                              'layer':layer,'id':mid,'mem_id':mid,'confirmable':False}))
+        layer_total = sum(len(t) + 1 for t, *_ in prepared)
+        share_mode = (layer == 'longterm' and budget >= 200 and len(prepared) > 1 and used + layer_total > budget)
+        for idx, (text, prefix, body_text, has_later, meta) in enumerate(prepared):
+            rem_items = len(prepared) - idx
+            rem_budget = max(0, budget - used - (1 if lines else 0))
+            item_cap = max(240, rem_budget // rem_items) if (share_mode and rem_items > 1) else None
+            pack(text, meta, prefix=prefix, body=body_text,
+                 allow_excerpt=(not has_later), max_item_chars=item_cap)
 
     for row in (core_result.get('_window_results') or {}).get('items',[]):
         his = str(row.get('his') or '').replace('\n',' / ')

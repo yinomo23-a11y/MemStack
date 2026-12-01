@@ -962,6 +962,9 @@ class MemoryManager:
         from services.write_receipts import previous, record
         operation_id = kwargs.pop("operation_id", None)
         receipt_payload = kwargs.pop("receipt_payload", content)
+        pre_emb = kwargs.pop("_precomputed_embedding", None)
+        if pre_emb is None and self.embedding_func:
+            pre_emb = self.embedding_func(content)
         with self.lock:
             if not os.path.exists(WORKING_MEM_PATH):
                 data = {"sessions": {}}
@@ -987,13 +990,14 @@ class MemoryManager:
                 #   留痕但**不影响写入** —— 工作记忆该存还是要存。
                 self._last_tag_error = "%s: %s" % (type(_te2).__name__, _te2)
                 try:
+                    import sys as _sys_w
                     print("[working] ⚠️ 打标失败（记忆照常写入，标记留空）: %s"
-                          % self._last_tag_error)
+                          % self._last_tag_error, file=_sys_w.stderr)
                 except Exception:
                     pass
 
-            if self.embedding_func:
-                new_mem.embedding = self.embedding_func(content)
+            if pre_emb is not None:
+                new_mem.embedding = pre_emb
 
             mem_list = [MemoryItem.from_dict(d) for d in session["working_memory"]]
             if len(mem_list) >= WORKING_MEM_MAX_CHUNKS:
@@ -1096,6 +1100,7 @@ class MemoryManager:
         force_flush: bool = False,
         query_text: str = "",
         reinforce: bool = False,
+        top_k: Optional[int] = None,
     ):
         """召回长时记忆。
 
@@ -1129,12 +1134,13 @@ class MemoryManager:
           生产召回（memory_cli / bridge）保持默认 True，行为不变。
         """
         target_mems = active_mems if active_mems is not None else self.active_mems
-        from services.recall_policy import RecallContext, select
-        context = getattr(self, '_request_context', RecallContext(query_text))
-        from services.evidence_store import load as load_evidence
-        sources = load_evidence()
-        sources.update({m.mem_id: m for m in self.cold_mems + self.shortterm_mems + self.active_mems})
-        target_mems = select(target_mems, context, sources=sources)
+        if not (active_mems is None and getattr(self, '_already_selected', False)):
+            from services.recall_policy import RecallContext, select
+            context = getattr(self, '_request_context', RecallContext(query_text))
+            from services.evidence_store import load as load_evidence
+            sources = load_evidence()
+            sources.update({m.mem_id: m for m in self.cold_mems + self.shortterm_mems + self.active_mems})
+            target_mems = select(target_mems, context, sources=sources)
 
         # ★ 2026-11-13：召回前先按门控标签过滤。
         #
@@ -1192,24 +1198,26 @@ class MemoryManager:
         except Exception:
             _use_rrf = False
 
-        from config import RECALL_SEMANTIC_MIN_SIM
+        from config import RECALL_SEMANTIC_MIN_SIM, RECALL_TOP_K as _DEFAULT_TOP_K
+        eff_top_k = _DEFAULT_TOP_K if top_k is None else max(1, int(top_k))
         min_similarity = RECALL_SEMANTIC_MIN_SIM if getattr(self, "_request_context", None) is not None else None
         if _use_rrf:
             try:
                 from recall_engine import rrf_recall
                 results = rrf_recall(
                     query_embedding, entities, emotion, target_mems,
-                    query_text=query_text or "", min_similarity=min_similarity,
+                    top_k=eff_top_k, query_text=query_text or "", min_similarity=min_similarity,
                 )
             except Exception as exc:
                 # RRF 这条新路炸了，退回已验证的 hybrid_rerank —— 绝不因为新功能让召回挂掉
-                print(f"[recall] rrf_recall 失败，退回 hybrid_rerank: {exc}")
+                import sys as _sys_r
+                print(f"[recall] rrf_recall 失败，退回 hybrid_rerank: {exc}", file=_sys_r.stderr)
                 results = hybrid_rerank(query_embedding, entities, emotion, target_mems,
-                                         update_strength=reinforce,
+                                         top_k=eff_top_k, update_strength=reinforce,
                                          query_text=query_text or "", min_similarity=min_similarity)
         else:
             results = hybrid_rerank(query_embedding, entities, emotion, target_mems,
-                                         update_strength=reinforce,
+                                         top_k=eff_top_k, update_strength=reinforce,
                                          query_text=query_text or "", min_similarity=min_similarity)
 
         # 身份问法 → 补充 stable_profile 候选（只保留泛化住址匹配，避免过拟合）。
@@ -1276,15 +1284,11 @@ class MemoryManager:
                         #     分数最低的 1~2 条。已实测确认不影响边界 query。
                         #
                         #   ⚠️ top_k 从 config 读，recall() 自身没有这个参数
-                        _tk = 5
-                        try:
-                            from config import RECALL_TOP_K as _tk
-                        except Exception:
-                            _tk = 5
-                        results = (_picked + list(results))[:_tk]
+                        results = (_picked + list(results))[:eff_top_k]
+                        import sys as _sys_id
                         print("[recall] 身份问法 → 补充 %d 条 stable_profile"
                               "（命中 %s 个词）"
-                              % (len(_picked), _extras[0][0]))
+                              % (len(_picked), _extras[0][0]), file=_sys_id.stderr)
         except Exception:
             pass          # 特判失败绝不影响主召回
 
@@ -1413,14 +1417,9 @@ class MemoryManager:
         #   为什么用 assert 而不是 if+警告：
         #     这是内部契约违反，属于代码 bug，不是运行时可恢复的状态。
         #     静默截断会让问题再藏三个月。
-        _tk = 5
-        try:
-            from config import RECALL_TOP_K as _tk
-        except Exception:
-            _tk = 5
-        assert len(results) <= _tk, (
-            "recall() 返回 %d 条，超过 RECALL_TOP_K=%d —— 契约被破坏"
-            % (len(results), _tk))
+        assert len(results) <= eff_top_k, (
+            "recall() 返回 %d 条，超过 top_k=%d —— 契约被破坏"
+            % (len(results), eff_top_k))
 
         return results
 
@@ -1448,6 +1447,7 @@ class MemoryManager:
             self._last_save_at = time.time()
             return True
         except Exception as e:
-            print(f"[flush] 写回失败: {e}")
+            import sys as _sys_fl
+            print(f"[flush] 写回失败: {e}", file=_sys_fl.stderr)
             return False
 

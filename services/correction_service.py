@@ -10,7 +10,7 @@ def correct(manager, mem_id, content, *, operation_id, reason, effective_from=No
         raise ValueError('correction requires content, reason and operation_id')
     from atomic_io import atomic_write_json
     from schema import MemoryItem
-    from services.evidence_semantics import timestamp
+    from services.evidence_semantics import timestamp, valid_vector
     from services.write_receipts import previous, record
     from services.deletion_service import excluded
     from services.memory_tools import window
@@ -25,7 +25,12 @@ def correct(manager, mem_id, content, *, operation_id, reason, effective_from=No
     if scoped or effective_to is not None:
         transaction = json.dumps([mem_id, content, reason, requested_start, subject, predicate,
                                   session_id, requested_end], ensure_ascii=False)
+    clean_content = str(content).strip()
+    # Compute embedding before acquiring the global lock to avoid blocking concurrent reads.
+    pre_emb = manager.embedding_func(clean_content) if manager.embedding_func else None
     with manager.lock:
+        if getattr(manager, '_active_write_fields', None):
+            manager.flush()
         for pool in ('active', 'shortterm', 'cold'):
             path = manager._pool_path(pool)
             try:
@@ -52,7 +57,7 @@ def correct(manager, mem_id, content, *, operation_id, reason, effective_from=No
                 raise ValueError("correction begins before the original")
             end = requested_end if effective_to is not None else old_end
             start, end = window(start, end)
-            replacement = MemoryItem(str(content).strip(), mem_type='short_term' if pool == 'shortterm' else 'long_term',
+            replacement = MemoryItem(clean_content, mem_type='short_term' if pool == 'shortterm' else 'long_term',
                                      session_id=row.get('session_id'), source=source,
                                      category='private' if pool == 'private' else '',
                                      is_private=pool == 'private' or bool(row.get('is_private')))
@@ -68,8 +73,9 @@ def correct(manager, mem_id, content, *, operation_id, reason, effective_from=No
             replacement.predicate = predicate
             replacement.status = 'active'
             replacement.content_source = 'explicit_correction'
-            if manager.embedding_func:
-                replacement.embedding = manager.embedding_func(replacement.content)
+            if pre_emb is not None:
+                replacement.embedding = pre_emb
+            vec_ready = valid_vector(replacement.embedding)
             cutoff = start if start is not None else now
             row['effective_to'] = min(old_end, cutoff) if old_end is not None else cutoff
             row['corrected_by'] = replacement.mem_id
@@ -77,11 +83,14 @@ def correct(manager, mem_id, content, *, operation_id, reason, effective_from=No
             row['corrected_at'] = now
             data['memories'].append(replacement.to_dict())
             result = {'state': 'corrected', 'pool': pool, 'original_id': mem_id,
-                      'mem_id': replacement.mem_id, 'written': True}
+                      'mem_id': replacement.mem_id, 'written': True, 'vector_ready': vec_ready}
             record(data, operation_id, transaction, result)
             atomic_write_json(path, data)
             manager.active_mems = manager._load_active_mems()
             manager.shortterm_mems = manager._load_shortterm_mems()
             manager.cold_mems = manager._load_cold_mems()
+            if hasattr(manager, '_pool_stamps'):
+                for p_name in ('active', 'shortterm', 'cold'):
+                    manager._pool_stamps[p_name] = manager._pool_stamp(p_name)
             return result
     raise KeyError(mem_id)

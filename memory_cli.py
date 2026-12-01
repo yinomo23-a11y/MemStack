@@ -837,17 +837,19 @@ def main():
             _mark("load")
             emotion = payload.get("emotion") or {"valence": "neutral",
                                                  "intensity": 50}
-            core = recall_core(
-                mgr, query, emotion=emotion,
-                entities=payload.get("entities") or None,
-                embedding_func=get_embedding,
-                top_k=10, session_id=str(payload.get('sessionId') or ''),
-                as_of=payload.get('as_of'),subject=str(payload.get('subject') or ''),
-                predicate=str(payload.get('predicate') or ''))
-            if core.get('input_error'):
-                return _out({"ok": False, "error": core['input_error']})
-            requested_budget = max(100, min(_BUDGET, int(payload.get('budget') or _BUDGET)))
-            rendered = render_for_prompt(core, budget=requested_budget)
+            import contextlib
+            with contextlib.redirect_stdout(sys.stderr):
+                core = recall_core(
+                    mgr, query, emotion=emotion,
+                    entities=payload.get("entities") or None,
+                    embedding_func=get_embedding,
+                    top_k=10, session_id=str(payload.get('sessionId') or ''),
+                    as_of=payload.get('as_of'),subject=str(payload.get('subject') or ''),
+                    predicate=str(payload.get('predicate') or ''))
+                if core.get('input_error'):
+                    return _out({"ok": False, "error": core['input_error']})
+                requested_budget = max(100, min(_BUDGET, int(payload.get('budget') or _BUDGET)))
+                rendered = render_for_prompt(core, budget=requested_budget)
             _mark("recall_render")
             return _out({
                 "ok": True,

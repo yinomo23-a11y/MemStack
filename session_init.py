@@ -393,15 +393,17 @@ def get_mood_line() -> str:
 
     什么时候可以删：确认没有外部脚本 import 它之后。
     """
-    mood_data = _load_json(MOOD_FILE_PATH)
     try:
+        mood_data = _load_json(MOOD_FILE_PATH)
         moods = mood_data.get("moods", {})
         last_active = mood_data.get("lastActive", "__default__")
         cur = moods.get(last_active, moods.get("__default__", {}))
         mood_val = cur.get("mood", 50)
         reason = cur.get("lastReason", "")
         return f"当前情绪状态：{mood_val}/100。" + (f"原因：{reason[:120]}" if reason else "")
-    except Exception:
+    except Exception as exc:
+        import sys as _sys_m
+        _sys_m.stderr.write(f"[session_init] 读取情绪状态失败，已降级为默认情绪: {type(exc).__name__}\n")
         return "当前情绪：平静"
 
 

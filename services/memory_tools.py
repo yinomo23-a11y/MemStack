@@ -12,10 +12,11 @@ def window(start, end):
     return start, end
 
 
-def add_active(manager, content, session_id, options, operation_id=None, fingerprint=None):
+def add_active(manager, content, session_id, options, operation_id=None, fingerprint=None, _precomputed_embedding=None):
     from atomic_io import atomic_write_json
     from schema import MemoryItem
     from services.deletion_service import excluded
+    from services.evidence_semantics import valid_vector
     from services.write_receipts import previous, record
 
     if not str(content or "").strip():
@@ -26,6 +27,10 @@ def add_active(manager, content, session_id, options, operation_id=None, fingerp
     start, end = window(fields.pop("effective_from", None), fields.pop("effective_to", None))
     payload = fingerprint if fingerprint is not None else content
     path = manager._pool_path("active")
+    # Compute embedding outside the global file lock to avoid blocking concurrent reads.
+    emb = _precomputed_embedding
+    if emb is None and manager.embedding_func:
+        emb = manager.embedding_func(content)
     with manager.lock:
         if excluded(dict(fields, content=content, session_id=session_id)):
             raise ValueError("source_deleted")
@@ -39,12 +44,13 @@ def add_active(manager, content, session_id, options, operation_id=None, fingerp
             return prior
         item = MemoryItem(content, mem_type="long_term", session_id=session_id, **fields)
         item.effective_from, item.effective_to = start, end
-        if manager.embedding_func:
-            item.embedding = manager.embedding_func(content)
+        if emb is not None:
+            item.embedding = emb
+        vec_ready = valid_vector(item.embedding)
         item.strength = max(item.strength, 70.0)
         item.consolidation_level = 3
         data.setdefault("memories", []).append(item.to_dict())
-        result = {"written": True, "mem_id": item.mem_id, "pool": "active"}
+        result = {"written": True, "mem_id": item.mem_id, "pool": "active", "vector_ready": vec_ready}
         record(data, operation_id, payload, result)
         atomic_write_json(path, data)
         manager.active_mems.append(item)
@@ -75,6 +81,7 @@ def mcp_add(manager, args):
     if durable:
         fields.update(effective_from=start, effective_to=end)
     payload = json.dumps([session_id, content, manual, tags, start, end], ensure_ascii=False)
+    pre_emb = manager.embedding_func(content) if manager.embedding_func else None
     with manager.lock:
         if operation_id:
             other_pool = WORKING_MEM_PATH if durable else manager._pool_path("active")
@@ -86,9 +93,11 @@ def mcp_add(manager, args):
             if prior is not None:
                 return prior
         if durable:
-            return add_active(manager, content, session_id, fields, operation_id, payload)
+            return add_active(manager, content, session_id, fields, operation_id, payload,
+                              _precomputed_embedding=pre_emb)
         return manager.add_working_memory(session_id, content, **fields,
-                                          operation_id=operation_id, receipt_payload=payload)
+                                          operation_id=operation_id, receipt_payload=payload,
+                                          _precomputed_embedding=pre_emb)
 
 
 def cold_search(manager, args, embedding_func):
@@ -171,7 +180,9 @@ def supplemental_matches(view, context, sources, query_vector):
 
     query = re.sub(r"[^\w]+", " ", context.query.casefold()).strip()[:400]
     use_lexical = not valid_vector(query_vector)
-    active = [m for m in view.active_mems if m.source == "manual_remember"
+    active = [m for m in view.active_mems
+              if (m.source in ("manual_remember", "owner_correction")
+                  or getattr(m, "content_source", "") == "explicit_correction")
               and (use_lexical or not valid_vector(m.embedding))]
     shortterm = [m for m in view.shortterm_mems if use_lexical or not valid_vector(m.embedding)]
     work = []

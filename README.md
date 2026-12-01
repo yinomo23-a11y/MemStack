@@ -20,6 +20,31 @@ That is the whole setup. An empty checkout bootstraps itself on first use.
 
 ## Memory reliability fixes
 
+### v3.2.1 (recall packing, update preservation & concurrency)
+
+- **Budget-aware excerpt packing**: `render_for_prompt()` extracts query-relevant
+  excerpts in chronological order (preserving timestamp and qualification headers)
+  instead of dropping top-ranked long records or letting one long record starve
+  multi-session results. Short records and dual-layer `later_thought` items stay
+  intact. On LongMemEval-M (120 stratified questions, 3000-char default budget),
+  delivered `Hit` rose from `64.7% → 87.3%` and `All-Evidence` from `30.4% → 73.5%`.
+- **Update-safe consolidation deduplication**: `_find_duplicate()` no longer
+  merges semantically similar records (`cos >= 0.78`) when numbers/quantities,
+  negation polarity, or explicit update cues diverge—preventing consolidation
+  from discarding updated facts while reinforcing stale ones.
+- **Zero-vector resilience & accurate status**: `add_active` and `correct` report
+  `vector_ready`; `supplemental_matches` now rescues unready-vector corrections
+  before candidate vector stripping; skipping an unready candidate records a
+  non-fatal warning instead of marking valid MCP recall responses `isError=true`.
+- **Concurrency, protocol & hot-path fixes**: embedding calls run outside
+  `manager.lock`; `recall_core(..., top_k=...)` is forwarded to `MemoryManager.recall`;
+  `_lexical_results` respects age/slot filtering; corrupt mood files degrade
+  gracefully; `recall_engine` drops the unsafe `id()`-keyed matrix cache;
+  `window_recall` reuses the query embedding and writes cache atomically;
+  redundant `select()`/`deepcopy()` work is removed (~2× lower recall latency).
+
+### v3.2.0 / prior reliability fixes
+
 - Consolidation writes destination pools before removing source records. Retries
   after an interrupted write preserve cold memories and avoid repeating working
   memory promotion or reinforcement.

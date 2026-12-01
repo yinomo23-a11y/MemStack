@@ -362,6 +362,22 @@ def _find_duplicate(new_mem: MemoryItem, long_term_list: List[MemoryItem]) -> in
         dates_b=set(_dates.findall(r'今天|明天|后天|周末|下周|\d{1,2}月\d{1,2}[日号]|\d{1,2}点',mem.content or ''))
         if dates_a and dates_b and dates_a!=dates_b:
             continue
+        # Do not collapse distinct facts/updates that diverge on numbers, negation, or explicit update cues.
+        _new_txt = str(new_mem.content or '')
+        _old_txt = str(mem.content or '')
+        _old_norm = _norm(_old_txt)
+        if new_norm != _old_norm:
+            _num_pat = r'\d+(?:\.\d+)?|[零一二两三四五六七八九十百千万]+'
+            _nums_a = _dates.findall(_num_pat, _new_txt)
+            _nums_b = _dates.findall(_num_pat, _old_txt)
+            if (_nums_a or _nums_b) and _nums_a != _nums_b:
+                continue
+            _neg_pat = r'(?:不|没|别|不再|戒了|取消|停了|\bnot\b|\bno longer\b|\bstopped\b|\bnever\b)'
+            if bool(_dates.search(_neg_pat, _new_txt, _dates.I)) != bool(_dates.search(_neg_pat, _old_txt, _dates.I)):
+                continue
+            _upd_pat = r'(?:改成|改为|换成|换了|换号|搬到|搬去|搬家|离职|跳槽|现在是|最新|不再|\bswitched\b|\bmoved to\b|\bchanged to\b|\bupdated\b)'
+            if _dates.search(_upd_pat, _new_txt, _dates.I):
+                continue
         # ① 向量可用时走向量
         if _has_valid_emb(new_mem.embedding) and _has_valid_emb(mem.embedding):
             if cosine_similarity(new_mem.embedding, mem.embedding) >= DEDUPLICATION_SIM_THRESHOLD:
